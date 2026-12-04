@@ -1,0 +1,38 @@
+--- helio-generated/governed-release.yml	2026-12-04 14:10:18
++++ .github/workflows/governed-release.yml	2026-12-04 14:10:27
+@@ -23,6 +23,7 @@
+ permissions:
+   contents: read
+   deployments: write
++  packages: write  # GHCR ADAPTATION: the job token pushes the image
+ 
+ jobs:
+   build:
+@@ -36,6 +37,8 @@
+         run: docker build --tag governed-app:${CI_COMMIT_SHA:-${GITHUB_SHA:-local}} .
+       - name: Publish this build's artifact to the registry
+         id: publish
++        env:
++          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # GHCR ADAPTATION
+         run: ./scripts/publish-artifact.sh >> "$GITHUB_OUTPUT"
+   sbom:
+     runs-on: ubuntu-latest
+@@ -64,6 +67,7 @@
+     permissions:
+       id-token: write
+       contents: read
++      packages: write  # GHCR ADAPTATION: cosign pushes .sig/.att
+     steps:
+       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+       - name: Fetch the SBOM of this build
+@@ -83,8 +87,8 @@
+         env:
+           ARTIFACT_URI: ${{ needs.build.outputs.artifact_uri }}
+           REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+-          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+-          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
++          REGISTRY_USERNAME: ${{ github.actor }}  # GHCR ADAPTATION
++          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}  # GHCR ADAPTATION
+         run: |
+           set -euo pipefail
+           registry="${ARTIFACT_URI%%/*}"

@@ -1,0 +1,128 @@
+# Generated from approved golden template github_actions:container
+# Edit through the guided choices or chat refinement; review before publish.
+# Signed keyless (Sigstore, OIDC issuer https://token.actions.githubusercontent.com): cosign 2.4.1 signs, attests and verifies the published digest;
+# Deployments wait for signing. Configure REGISTRY_HOST, REGISTRY_USERNAME and REGISTRY_PASSWORD
+# exclusively as secrets of the protected artifact-signing environment. Include the port in REGISTRY_HOST if used.
+name: helio-signing-probe governed release
+run-name: ${{ inputs.helio_execution_id || github.sha }}
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      helio_execution_id:
+        required: true
+        type: string
+      helio_release_id:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  deployments: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_uri: ${{ steps.publish.outputs.artifact_uri }}
+      artifact_digest: ${{ steps.publish.outputs.artifact_digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build
+        run: docker build --tag governed-app:${CI_COMMIT_SHA:-${GITHUB_SHA:-local}} .
+      - name: Publish this build's artifact to the registry
+        id: publish
+        run: ./scripts/publish-artifact.sh >> "$GITHUB_OUTPUT"
+  sbom:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: cyclonedx
+          output: sbom.cdx.json
+      - name: Attach SBOM to the release record
+        run: ./scripts/publish-sbom.sh sbom.cdx.json
+      - name: Hand the SBOM to the signing job
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sbom
+          path: sbom.cdx.json
+          if-no-files-found: error
+  sign_artifact:
+    runs-on: ubuntu-latest
+    environment: artifact-signing
+    needs: [sbom, build]
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the SBOM of this build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: sbom
+          path: .
+      - name: Install cosign 2.4.1
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cosign"; mkdir -p "$dir"
+          curl -fsSL -m 300 -o "$dir/cosign" "https://github.com/sigstore/cosign/releases/download/v2.4.1/cosign-linux-amd64"
+          echo "8b24b946dd5809c6bd93de08033bcf6bc0ed7d336b7785787c080f574b89249b  $dir/cosign" | sha256sum -c -
+          chmod 0755 "$dir/cosign"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Log in to the artifact registry
+        env:
+          ARTIFACT_URI: ${{ needs.build.outputs.artifact_uri }}
+          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          registry="${ARTIFACT_URI%%/*}"
+          if [ "$registry" = "$ARTIFACT_URI" ] || ! printf '%s' "$registry" | grep -Eq '^[a-z0-9-]+(\.[a-z0-9-]+)*(:[0-9]{1,5})?$' || ! printf '%s' "$registry" | grep -Eq '[.:]'; then echo '::error::The published artifact URI does not start with a registry host; nothing signed'; exit 1; fi
+          if [ "$registry" != "${REGISTRY_HOST:-}" ]; then echo '::error::The published registry must exactly match the protected REGISTRY_HOST setting; nothing signed'; exit 1; fi
+          if [ -z "${REGISTRY_USERNAME:-}" ] || [ -z "${REGISTRY_PASSWORD:-}" ]; then echo '::error::REGISTRY_USERNAME and REGISTRY_PASSWORD are required to sign in the registry; nothing signed'; exit 1; fi
+          printf '%s' "$REGISTRY_PASSWORD" | docker login "$registry" --username "$REGISTRY_USERNAME" --password-stdin
+      - name: Sign and attest the published digest
+        env:
+          ARTIFACT_URI: ${{ needs.build.outputs.artifact_uri }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.artifact_digest }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$IMAGE_DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then echo '::error::The image digest is not sha256:<64 lowercase hex>; nothing signed'; exit 1; fi
+          image="${ARTIFACT_URI%@$IMAGE_DIGEST}"
+          if ! printf '%s' "$image" | grep -Eq '^[a-z0-9.:-]+(/[a-z0-9._-]+)+$'; then echo '::error::The image repository is not a plain registry/repository name (no tag, no digest); nothing signed'; exit 1; fi
+          if [ ! -s sbom.cdx.json ]; then echo '::error::No SBOM to attest; nothing signed'; exit 1; fi
+          if [ -z "${WORKFLOW_REF:-}" ] || [ -z "${GITHUB_SERVER_URL:-}" ]; then echo '::error::No workflow identity (WORKFLOW_REF, GITHUB_SERVER_URL); nothing signed'; exit 1; fi
+          identity="$GITHUB_SERVER_URL/$WORKFLOW_REF"
+          ref="$image@$IMAGE_DIGEST"
+          cosign sign --yes "$ref"
+          cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "$ref"
+          cosign verify --certificate-identity="$identity" --certificate-oidc-issuer=https://token.actions.githubusercontent.com "$ref" > /dev/null
+          cosign verify-attestation --certificate-identity="$identity" --certificate-oidc-issuer=https://token.actions.githubusercontent.com --type cyclonedx "$ref" > /dev/null
+          { echo "Signed, attested and verified $ref (keyless)."; echo "Certificate identity: $identity"; echo "OIDC issuer: https://token.actions.githubusercontent.com"; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  deploy_dev:
+    runs-on: ubuntu-latest
+    needs: [sign_artifact, build]
+    environment: dev
+    outputs:
+      artifact_uri: ${{ needs.build.outputs.artifact_uri }}
+      artifact_digest: ${{ needs.build.outputs.artifact_digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Deploy dev
+        id: deploy
+        env:
+          ARTIFACT_URI: ${{ needs.build.outputs.artifact_uri }}
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
+        run: ./scripts/deploy.sh dev >> "$GITHUB_OUTPUT"
